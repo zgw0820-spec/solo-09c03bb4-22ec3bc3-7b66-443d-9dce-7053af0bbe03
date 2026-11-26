@@ -17,6 +17,19 @@ def _split_hosts(raw: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"环境变量 {name} 必须是非负整数, 收到 {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"环境变量 {name} 必须是非负整数, 收到 {raw!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     # Host:port values that are considered "local repositories". Any image
@@ -31,6 +44,11 @@ class Settings:
     # Platforms checked when the pod template does not pin an architecture.
     default_platforms: tuple[str, ...] = ("linux/amd64", "linux/arm64")
     request_timeout: float = float(os.getenv("REGISTRY_TIMEOUT", "5"))
+    # Maximum number of tagged index manifests kept in the in-process cache.
+    # 0 disables the cache and restores full-body fetches on every admission.
+    index_cache_size: int = field(
+        default_factory=lambda: _env_int("INDEX_CACHE_SIZE", 128)
+    )
 
 
 settings = Settings()

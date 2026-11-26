@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from .admission.cache import IndexCache
 from .admission.config import settings
 from .admission.policy import AdmissionFailure, build_patches
 from .admission.registry import RegistryClient
@@ -17,11 +18,16 @@ from .admission.registry import RegistryClient
 logger = logging.getLogger("image-digest-webhook")
 logging.basicConfig(level=logging.INFO)
 
-app = FastAPI(title="image-digest-admission", version="1.0.0")
+app = FastAPI(title="image-digest-admission", version="1.1.0")
 
 ADMISSION_API_VERSION = "admission.k8s.io/v1"
 ADMISSION_KIND = "AdmissionReview"
 MUTATING_OPERATIONS = frozenset({"CREATE", "UPDATE"})
+
+# One bounded in-process cache shared by every admission handled by this
+# worker process; the HTTP fetcher itself stays stateless and thread-safe.
+index_cache = IndexCache(settings.index_cache_size)
+registry_client = RegistryClient(settings, cache=index_cache)
 
 
 class AdmissionReviewPayload(BaseModel):
@@ -95,7 +101,7 @@ def mutate(review: AdmissionReviewPayload) -> dict[str, Any]:
     try:
         patches = build_patches(
             request_object=request_object,
-            client=RegistryClient(settings),
+            client=registry_client,
             settings=settings,
         )
     except AdmissionFailure as exc:

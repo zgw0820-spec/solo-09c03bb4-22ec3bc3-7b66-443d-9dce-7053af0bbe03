@@ -1,9 +1,11 @@
 """End-to-end smoke test over real HTTP (stdlib only).
 
 Spins up a local HTTP server implementing the tiny subset of the
-Distribution v2 manifest API that HttpxManifestFetcher uses, then runs
-the full policy through it.  This validates URL construction, headers and
-Docker-Content-Digest handling without Docker or third-party packages.
+Distribution v2 manifest API that HttpxManifestFetcher uses (including
+strong ETags and ``If-None-Match`` / 304 handling), then runs the full
+policy through it.  This validates URL construction, headers, conditional
+requests and Docker-Content-Digest handling without Docker or third-party
+packages.
 """
 
 import hashlib
@@ -17,10 +19,12 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.admission.cache import IndexCache  # noqa: E402
 from app.admission.config import Settings  # noqa: E402
 from app.admission.images import parse_image_reference  # noqa: E402
 from app.admission.policy import AdmissionFailure, build_patches  # noqa: E402
 from app.admission.registry import (  # noqa: E402
+    ManifestResponse,
     RegistryClient,
     RegistryError,
 )
@@ -80,6 +84,10 @@ class _RegistryState:
         # reference -> (manifest dict, digest)
         self.content: dict[tuple[str, str], tuple[dict, str]] = {}
         self.tags: dict[tuple[str, str], str] = {}
+        # Every request: (repo, reference, if_none_match)
+        self.request_log: list[tuple[str, str, str | None]] = []
+        # Count body-bearing 200 responses for tag references specifically.
+        self.full_bodies: list[tuple[str, str]] = []
 
     def put_tag(self, repo, tag, index, index_digest, children):
         self.tags[(repo, tag)] = index_digest
@@ -107,13 +115,30 @@ class Handler(BaseHTTPRequestHandler):
             elif (repo, reference) in STATE.content:
                 manifest, digest = STATE.content[(repo, reference)]
             else:
+                STATE.request_log.append((repo, reference,
+                                          self.headers.get("If-None-Match")))
                 self.send_response(404)
                 self.end_headers()
                 return
+
+            etag = '"' + digest + '"'
+            if_none_match = self.headers.get("If-None-Match")
+            STATE.request_log.append((repo, reference, if_none_match))
+
+            if if_none_match is not None and if_none_match == etag:
+                # Conditional hit: 304 carries no body, proving the index
+                # payload was not re-downloaded.
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+
             body = canonical(manifest)
+            STATE.full_bodies.append((repo, reference))
             self.send_response(200)
             self.send_header("Content-Type", manifest["mediaType"])
             self.send_header("Docker-Content-Digest", digest)
+            self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -128,22 +153,35 @@ class UrllibFetcher:
     def __init__(self, base_url):
         self.base_url = base_url.rstrip("/")
 
-    def __call__(self, ref, reference):
+    def __call__(self, ref, reference, etag=None):
         import urllib.error
         import urllib.request
 
         url = f"{self.base_url}/v2/{ref.repository_url_path}/manifests/{reference}"
+        headers = {}
+        if etag is not None:
+            headers["If-None-Match"] = etag
+        req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                digest = resp.headers["Docker-Content-Digest"]
-                manifest = json.loads(resp.read())
+            resp = urllib.request.urlopen(req, timeout=5)
         except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                if etag is None:
+                    raise RegistryError("仓库在无条件请求下返回 304")
+                return ManifestResponse.not_modified_result(etag)
             if exc.code == 404:
                 raise RegistryError(
                     f"清单不存在: {ref.repository}:{reference}"
                 ) from exc
             raise RegistryError(f"HTTP {exc.code}") from exc
-        return manifest, digest
+        with resp:
+            code = resp.status
+            if code == 304:
+                return ManifestResponse.not_modified_result(etag)
+            digest = resp.headers["Docker-Content-Digest"]
+            manifest = json.loads(resp.read())
+            return ManifestResponse.full(manifest, digest,
+                                         resp.headers.get("ETag"))
 
 
 class HttpEndToEndTests(unittest.TestCase):
@@ -160,6 +198,7 @@ class HttpEndToEndTests(unittest.TestCase):
             registry_upstream=cls.base_url,
             default_platforms=("linux/amd64", "linux/arm64"),
             request_timeout=5.0,
+            index_cache_size=16,
         )
 
     @classmethod
@@ -168,9 +207,16 @@ class HttpEndToEndTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join(timeout=5)
 
-    def _client(self):
-        return RegistryClient(self.settings,
-                              fetcher=UrllibFetcher(self.base_url))
+    def setUp(self):
+        STATE.request_log.clear()
+        STATE.full_bodies.clear()
+
+    def _client(self, cache_size=16):
+        return RegistryClient(
+            self.settings,
+            fetcher=UrllibFetcher(self.base_url),
+            cache=IndexCache(cache_size),
+        )
 
     def _deployment(self, image, node_selector=None):
         spec = {"containers": [{"name": "app", "image": image}]}
@@ -259,10 +305,87 @@ class HttpEndToEndTests(unittest.TestCase):
 
         second = build_patches(
             self._deployment("localhost:5000/apps/moving:v1"),
-            self._client(), self.settings,
+            client, self.settings,
         )
         self.assertIn(digest2, second[0]["value"])
         self.assertNotEqual(first[0]["value"], second[0]["value"])
+
+    def test_unchanged_tag_skips_index_body_on_second_admission(self):
+        index, index_digest, children = make_index(["amd64", "arm64"])
+        STATE.put_tag("apps/cached", "v1", index, index_digest, children)
+        client = self._client()
+        deploy = self._deployment("localhost:5000/apps/cached:v1")
+
+        first = build_patches(deploy, client, self.settings)
+        self.assertIn(index_digest, first[0]["value"])
+        tag_bodies_before = [
+            pair for pair in STATE.full_bodies if pair == ("apps/cached", "v1")
+        ]
+        self.assertEqual(len(tag_bodies_before), 1)
+
+        # Second admission with an unchanged tag: the server must see a
+        # conditional request and answer 304, so no second index body is
+        # downloaded; the patch digest stays identical.
+        second = build_patches(deploy, client, self.settings)
+        self.assertEqual(first, second)
+        tag_bodies_after = [
+            pair for pair in STATE.full_bodies if pair == ("apps/cached", "v1")
+        ]
+        self.assertEqual(len(tag_bodies_after), 1)
+        tag_requests = [
+            (repo, inm) for repo, ref, inm in STATE.request_log
+            if (repo, ref) == ("apps/cached", "v1")
+        ]
+        self.assertEqual(tag_requests[0][1], None)
+        self.assertIsNotNone(tag_requests[1][1])
+        self.assertTrue(tag_requests[1][1].startswith('"'))
+
+    def test_repoint_after_304_returns_full_body_and_new_digest(self):
+        index1, digest1, children1 = make_index(["amd64", "arm64"])
+        STATE.put_tag("apps/rep", "v1", index1, digest1, children1)
+        client = self._client()
+        deploy = self._deployment("localhost:5000/apps/rep:v1")
+
+        first = build_patches(deploy, client, self.settings)
+        self.assertIn(digest1, first[0]["value"])
+
+        # Re-point the tag at a genuinely different index.
+        index2, digest2, children2 = make_index(["amd64", "arm64"])
+        index2["annotations"] = {"released": "v2-http"}
+        digest2 = digest_of(canonical(index2))
+        STATE.tags[("apps/rep", "v1")] = digest2
+        STATE.content[("apps/rep", digest2)] = (index2, digest2)
+        for child_digest, child in children2.items():
+            STATE.content.setdefault(("apps/rep", child_digest),
+                                     (child, child_digest))
+
+        second = build_patches(deploy, client, self.settings)
+        self.assertIn(digest2, second[0]["value"])
+        # The new index body must have been fully downloaded.
+        self.assertIn(("apps/rep", "v1"), STATE.full_bodies)
+
+    def test_child_manifests_are_rechecked_even_on_304(self):
+        index, index_digest, children = make_index(["amd64", "arm64"])
+        STATE.put_tag("apps/keep", "v1", index, index_digest, children)
+        client = self._client()
+        deploy = self._deployment("localhost:5000/apps/keep:v1")
+        build_patches(deploy, client, self.settings)
+
+        # Delete the arm64 child by digest; the cached index still lists it.
+        arm_digest = next(
+            d["digest"] for d in index["manifests"]
+            if d["platform"]["architecture"] == "arm64"
+        )
+        del STATE.content[("apps/keep", arm_digest)]
+
+        with self.assertRaises(AdmissionFailure) as ctx:
+            build_patches(deploy, client, self.settings)
+        self.assertIn("清单不存在", str(ctx.exception))
+        # The tag itself was validated by 304 (only one full tag body).
+        tag_bodies = [
+            pair for pair in STATE.full_bodies if pair == ("apps/keep", "v1")
+        ]
+        self.assertEqual(len(tag_bodies), 1)
 
 
 if __name__ == "__main__":

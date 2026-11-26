@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.admission.cache import IndexCache  # noqa: E402
 from app.admission.config import Settings  # noqa: E402
 from app.admission.policy import (  # noqa: E402
     AdmissionFailure,
@@ -22,6 +23,7 @@ SETTINGS = Settings(
     registry_upstream="http://registry.invalid",
     default_platforms=("linux/amd64", "linux/arm64"),
     request_timeout=1.0,
+    index_cache_size=16,
 )
 
 
@@ -81,7 +83,9 @@ class PatchBuildingTests(unittest.TestCase):
         self.fake.add_multi_arch(
             "apps/broken", "v1", ["amd64", "arm64"], omit_child="amd64"
         )
-        self.client = RegistryClient(SETTINGS, fetcher=self.fake.fetcher)
+        self.client = RegistryClient(
+            SETTINGS, fetcher=self.fake.fetcher, cache=IndexCache(16)
+        )
 
     def test_tagged_containers_and_init_containers_are_pinned(self):
         obj = deployment(
@@ -112,7 +116,7 @@ class PatchBuildingTests(unittest.TestCase):
         )
         build_patches(obj, self.client, SETTINGS)
         tag_fetches = [
-            key for key in self.fake.call_log if key[1] == "v1"
+            (repo, ref) for repo, ref, _etag in self.fake.call_log if ref == "v1"
         ]
         self.assertEqual(tag_fetches, [("apps/demo", "v1")])
 

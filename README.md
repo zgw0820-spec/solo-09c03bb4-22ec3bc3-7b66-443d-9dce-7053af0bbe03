@@ -19,8 +19,22 @@ Kubernetes mutating admission webhook (FastAPI) that rewrites mutable image
 - 容器与初始化容器中**带标签**的镜像被替换为 OCI 索引摘要；已经带
   `@sha256:` 摘要的引用保持原样，且不会触发任何仓库请求。
 - 同一个 `(registry, repository, tag)` 在一次准入调用中只解析一次
-  （请求内缓存）；缓存不跨请求，下一次带标签提交会重新查询仓库，因此
-  标签改指会在新的一次准入中被观察到。
+  （请求内去重）；跨请求则由进程内的索引缓存接管：
+  - 首次取索引全文时，若仓库给出**强 ETag**（`"..."`，弱 ETag `W/"..."`
+    与缺失 ETag 都不缓存），把 ETag、索引摘要和正文一并缓存；
+  - 再次准入同一标签时携带 `If-None-Match` 发**条件请求**。仓库回
+    `304` 表示索引未变，本次不再下载索引正文，只复用“本次发出的
+    ETag”对应的那一份缓存；若该份已被 LRU 淘汰或 ETag 对不上，
+    则放弃 304、重新无条件取全文；
+  - 标签改指后旧 ETag 失配，仓库回 `200` 全文，新摘要立即生效并刷新缓存；
+  - 缓存份数上限由 `INDEX_CACHE_SIZE` 配置（默认 128，`0` 表示禁用，
+    退化为每次准入都取全文）；锁只保护内存簿记，HTTP 请求在锁外执行，
+    并发准入同一标签不会因缓存而串行；
+  - 仓库任何失败（连接错误、4xx/5xx、304 但拿不到对应副本）都直接
+    拒绝准入，绝不用旧缓存放行。
+- **即使索引未变（304），每次准入仍按本次所需架构重新拉取并核对子清单**
+  （子清单不缓存）：索引里缺少所需平台描述符、子清单 404 或摘要不一致，
+  一律拒绝且不发补丁。
 - 平台选择：
   - Pod 模板 `nodeSelector` 含 `kubernetes.io/arch` 时，只核对
     `linux/<该架构>`；
@@ -35,10 +49,11 @@ Kubernetes mutating admission webhook (FastAPI) that rewrites mutable image
 app/
   main.py                 FastAPI 入口：POST /mutate、GET /healthz
   admission/
-    config.py             环境变量配置
+    config.py             环境变量配置（含 INDEX_CACHE_SIZE）
+    cache.py              线程安全的有界 LRU 索引缓存
     images.py             镜像引用解析
-    registry.py           OCI Distribution API 客户端 + 平台核对
-    policy.py             架构选择、请求内缓存、JSON Patch 生成
+    registry.py           OCI Distribution API 客户端 + 条件请求 + 平台核对
+    policy.py             架构选择、请求内去重、JSON Patch 生成
 scripts/
   seed_registry.py        纯标准库：向本地仓库推送 OCI 测试夹具
   send_admission.py       纯标准库：发送 AdmissionReview 并解码补丁
@@ -67,11 +82,23 @@ curl -s http://localhost:8080/healthz
 python3 scripts/send_admission.py samples/deployment-create.json
 # allowed=true，patch 中两条 replace 均指向同一个 sha256 索引摘要
 
+# 再次提交完全相同的请求：标签没变，webhook 只发 If-None-Match 条件请求，
+# 仓库回 304、不下发索引正文；补丁摘要与上次完全相同
+python3 scripts/send_admission.py samples/deployment-create.json
+
+# 从仓库日志可以看到两次 GET 同一标签：第一次 200（有正文），第二次 304（无正文）
+docker compose logs --tail=200 registry | grep -E 'GET /v2/apps/demo/manifests/v1'
+# ... GET /v2/apps/demo/manifests/v1 200 ...
+# ... GET /v2/apps/demo/manifests/v1 304 ...
+# 而子清单（按摘要）每次准入仍会出现新的 GET .../manifests/sha256:... 200 记录
+
 # 模拟标签改指：把 demo:v1 重新指向 v2 的索引
 python3 scripts/seed_registry.py retag-demo
 
-# 再次提交同样的标签引用：新一次准入重新查仓库，补丁里的摘要随之变化
+# 条件请求里的旧 ETag 失配，仓库回 200 全文，补丁里的摘要换成新索引的摘要
 python3 scripts/send_admission.py samples/deployment-update.json
+docker compose logs --tail=200 registry | grep -E 'GET /v2/apps/demo/manifests/v1'
+# ... 最后一条同标签请求重新变为 200（下载了新索引正文）
 
 # 恢复现场
 python3 scripts/seed_registry.py reset-demo
@@ -133,6 +160,7 @@ python3 scripts/send_admission.py samples/deployment-non-local-registry.json
 | `ALLOWED_REGISTRIES` | `localhost:5000,registry:5000` | 允许解析的本地 registry host 列表，逗号分隔 |
 | `REGISTRY_UPSTREAM` | `http://registry:5000` | webhook 访问仓库用的地址（可与 workload 里的 host 不同） |
 | `REGISTRY_TIMEOUT` | `5` | 单次仓库 HTTP 请求超时（秒） |
+| `INDEX_CACHE_SIZE` | `128` | 单进程内缓存的标签索引份数上限（LRU）；`0` 禁用缓存，每次准入都取全文 |
 
 注意：补丁里保留镜像原始 host（如 `localhost:5000`），只把标签换成
 `@sha256:...`；webhook 自身通过 `REGISTRY_UPSTREAM` 访问仓库。
@@ -143,12 +171,17 @@ python3 scripts/send_admission.py samples/deployment-non-local-registry.json
 
 ```bash
 python3 -I tests/run.py
-# 34 tests OK：引用解析、平台选择、索引解析、请求内只解析一次、
-# 标签改指重新查询、缺平台/缺子清单/摘要不一致拒绝、真实 HTTP 端到端
+# 54 tests OK：引用解析、平台选择、索引解析、请求内同标签只解析一次、
+# 强 ETag 条件请求/304 复用/弱或缺失 ETag 不缓存、304 副本失效后重取全文、
+# LRU 容量与禁用、同标签并发不串行、标签改指取新摘要、缓存不掩盖仓库故障、
+# 304 下仍重取子清单并因缺子清单拒绝、真实 HTTP 端到端（含生产 fetcher 路径）
 ```
 
 `tests/test_http_e2e.py` 会在本机临时端口起一个实现了 Distribution v2
-清单子集的 HTTP 服务，走完整的 URL/请求头/摘要头处理路径。
+清单子集（含 ETag / 304）的 HTTP 服务，走完整的 URL/请求头/条件请求/
+摘要头处理路径。`tests/test_httpx_fetcher.py` 用仅含标准库的 httpx
+兼容 stub 驱动生产用的 `HttpxManifestFetcher`，覆盖 200/304/404/500/
+连接失败各分支，因此没有安装第三方依赖也能验证生产请求逻辑。
 
 ## 尚未完成 / 生产化差距
 
@@ -161,5 +194,8 @@ python3 -I tests/run.py
   `nodeAffinity`、多架构 `In` 取值、`OS/version/variant` 维度未处理。
 - 不接受嵌套索引（index 指向 index）；只核对清单可达性，未核对 blob 层。
 - 仓库查询失败目前快速失败拒绝请求，没有重试；高并发下的限流/熔断未实现。
+- 索引缓存是**单进程内存态**：多 worker / 多副本部署时每个进程各存一份，
+  没有共享缓存，也没有 TTL（仅靠 LRU 容量与每次准入的条件请求保持新鲜）；
+  若仓库不回 ETag，缓存自动不生效、每次取全文。
 - Compose 面向演示；未提供在真实集群安装 webhook 所需的
   Service / MutatingWebhookConfiguration 清单。

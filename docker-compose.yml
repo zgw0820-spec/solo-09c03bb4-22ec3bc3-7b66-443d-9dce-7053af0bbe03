@@ -24,6 +24,9 @@ services:
       ALLOWED_REGISTRIES: "localhost:5000,registry:5000"
       REGISTRY_UPSTREAM: "http://registry:5000"
       REGISTRY_TIMEOUT: "5"
+      # Max number of tagged index manifests cached in this webhook
+      # process; 0 disables the cache (full body fetched every admission).
+      INDEX_CACHE_SIZE: "128"
     depends_on:
       registry:
         condition: service_healthy
